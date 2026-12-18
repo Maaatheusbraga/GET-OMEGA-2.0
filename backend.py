@@ -15,6 +15,7 @@ from datetime import datetime, date  # Manipulação de datas
 import xlsxwriter # Biblioteca poderosa que escreve os dados no formato do Excel
 import re
 import uuid
+import time
 from collections import defaultdict
 from threading import Lock
 
@@ -392,7 +393,7 @@ async def login(payload: dict, req: Request):
 
 # ROTA 2: Gerador de Preview (Devolve apenas as 50 primeiras linhas para o React desenhar na tela)
 @app.post("/api/generate-base")
-async def generate_base(payload: dict, req: Request):
+def generate_base(payload: dict, req: Request):
     conn = None
     try:
         conn = pyodbc.connect(DB_CONFIG, autocommit=True)
@@ -411,6 +412,8 @@ async def generate_base(payload: dict, req: Request):
         cnpj, cli_id_int = str(p.get('p_cnpj') or '').strip(), int(p.get('p_cliente') or p.get('id_cliente') or 0)
 
         prefix, sql_exec, sql_select = get_sql(pid, cli_id_int, dt_i, dt_f, cnpj, user, reg, xml_f)
+        job_id = str(payload.get('jobId') or '')[:64]
+        _prog_set(job_id, stage="banco" if sql_exec else "consulta")
 
         if sql_exec:
             cursor.execute(prefix + sql_exec)
@@ -420,6 +423,7 @@ async def generate_base(payload: dict, req: Request):
                 _drain_cursor(cursor)
         
         all_tables = []
+        _prog_set(job_id, stage="consulta")
         target = cursor.execute(sql_select) if sql_select else cursor
         t_idx = 1
         
@@ -446,6 +450,7 @@ async def generate_base(payload: dict, req: Request):
             t_idx += 1
             if not target.nextset(): break
 
+        _prog_set(job_id, stage="concluido")
         return {"success": True, "data": all_tables}
     except Exception as e:
         audit_log.exception("PREVIEW | erro | modulo=%s | reg=%s", payload.get('procedureId', '').strip(), payload.get('reg', '').strip())
@@ -455,7 +460,7 @@ async def generate_base(payload: dict, req: Request):
 
 # ROTA 3: Gerador do Excel Completo (Puxa tudo, salva no HD temporariamente e envia via download)
 @app.post("/api/download-excel")
-async def download_excel(payload: dict, background_tasks: BackgroundTasks, req: Request):
+def download_excel(payload: dict, background_tasks: BackgroundTasks, req: Request):
     conn = None
     try:
         conn = pyodbc.connect(DB_CONFIG, autocommit=True)
@@ -475,12 +480,19 @@ async def download_excel(payload: dict, background_tasks: BackgroundTasks, req: 
         cnpj, cli_id_int = str(p.get('p_cnpj') or '').strip(), int(p.get('p_cliente') or p.get('id_cliente') or 0)
 
         prefix, sql_exec, sql_select = get_sql(pid, cli_id_int, dt_i, dt_f, cnpj, user, reg, xml_f)
+        job_id = str(payload.get('jobId') or '')[:64]
+        _prog_set(job_id, stage="banco" if sql_exec else "consulta", rows=0, total=None)
         if sql_exec:
             cursor.execute(prefix + sql_exec)
             # Só drena quando há SELECT separado depois (mesmo critério do preview).
             if sql_select:
                 _drain_cursor(cursor)
+        total_rows = None
+        if sql_select:
+            _prog_set(job_id, stage="consulta")
+            total_rows = _count_simple_select(conn.cursor(), sql_select)
         target = cursor.execute(sql_select) if sql_select else cursor
+        _prog_set(job_id, stage="excel", rows=0, total=total_rows)
 
         # Cria um arquivo temporário físico no servidor.
         # Importante: no Windows, manter o handle aberto pode causar lock/instabilidade ao enviar o arquivo.
@@ -527,6 +539,7 @@ async def download_excel(payload: dict, background_tasks: BackgroundTasks, req: 
                 rows = target.fetchmany(10000)
                 if not rows:
                     break
+                _prog_set(job_id, rows=rows_written_total + len(rows))
                 
                 for r in rows:
                     row_data = []
@@ -556,7 +569,9 @@ async def download_excel(payload: dict, background_tasks: BackgroundTasks, req: 
             if not target.nextset(): break
 
         # Fecha o arquivo temporário garantindo que tudo foi gravado
+        _prog_set(job_id, stage="finalizando", rows=rows_written_total)
         wb.close()
+        _prog_set(job_id, stage="concluido")
         
         # Agenda para o Python deletar o arquivo logo depois que o download finalizar no navegador
         background_tasks.add_task(remove_temp_file, tmp_path)
@@ -591,6 +606,49 @@ async def download_excel(payload: dict, background_tasks: BackgroundTasks, req: 
         return {"success": False, "error": str(e)}
     finally:
         if conn: conn.close()
+
+# ============================================================================
+# PROGRESSO DE EXPORTAÇÃO (barra de progresso do pop up de carregamento)
+# ============================================================================
+# O front gera um jobId, manda junto no POST e consulta /api/progress/{jobId} a cada ~1s.
+_PROGRESS: dict = {}
+_PROGRESS_LOCK = Lock()
+
+def _prog_set(job_id, **kw):
+    if not job_id: return
+    now = time.time()
+    with _PROGRESS_LOCK:
+        d = _PROGRESS.setdefault(job_id, {"started": now})
+        d.update(kw)
+        d["updated"] = now
+        # Limpeza: descarta jobs parados há mais de 30 min
+        for k in [k for k, v in _PROGRESS.items() if now - v.get("updated", now) > 1800]:
+            _PROGRESS.pop(k, None)
+
+def _count_simple_select(cursor, sql_select):
+    """Total de linhas de um SELECT simples (uma tabela, sem group by/join/union). None se não der para contar."""
+    try:
+        q = sql_select.strip()
+        if re.search(r'\b(group\s+by|join|union|distinct|top)\b', q, re.I): return None
+        m = re.match(r'^select\s+.+?\s+(from\s+TBL_\w+.*)$', q, re.I | re.S)
+        if not m: return None
+        tail = m.group(1)
+        idx = [x.start() for x in re.finditer(r'\s+order\s+by\s+', tail, re.I)]
+        if idx: tail = tail[:idx[-1]]
+        row = cursor.execute("SELECT COUNT(*) " + tail).fetchone()
+        return int(row[0])
+    except Exception:
+        return None
+
+@app.get("/api/progress/{job_id}")
+def get_progress(job_id: str):
+    with _PROGRESS_LOCK:
+        d = dict(_PROGRESS.get(job_id[:64]) or {})
+    if not d: return {"found": False}
+    d["found"] = True
+    d["elapsed"] = int(time.time() - d.pop("started", time.time()))
+    d.pop("updated", None)
+    return d
 
 # ROTA 4: Pesquisa Dinâmica de Clientes (Chamada a cada letra digitada)
 @app.get("/api/clientes")

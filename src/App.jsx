@@ -64,6 +64,32 @@ export default function App() {
   // VARIÁVEIS DE ESTADO (Se o valor delas mudar, a tela se atualiza sozinha)
   const [darkMode, setDarkMode] = useState(true); // Controla o tema claro/escuro
   const [isLoading, setIsLoading] = useState(false); // Mostra/esconde a tela de carregamento (engrenagem)
+  const [loadingKind, setLoadingKind] = useState('preview'); // 'preview' (Gerar Base) ou 'excel' (Baixar Excel)
+  const [progress, setProgress] = useState({ stage: '', rows: 0, total: null, elapsed: 0 }); // Andamento vindo do servidor
+
+  // Enquanto o pop up está aberto: cronômetro local (1s) + consulta o andamento real no servidor (1s)
+  useEffect(() => {
+    if (!isLoading || !progress.jobId) return;
+    const jobId = progress.jobId;
+    const t0 = Date.now();
+    const timer = setInterval(async () => {
+      const elapsed = Math.floor((Date.now() - t0) / 1000);
+      try {
+        const r = await fetch(`${API_BASE}/api/progress/${jobId}`);
+        const j = await r.json();
+        setProgress(p => j.found ? { ...p, stage: j.stage, rows: j.rows || 0, total: j.total ?? null, elapsed } : { ...p, elapsed });
+      } catch { setProgress(p => ({ ...p, elapsed })); }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isLoading, progress.jobId]);
+
+  const startLoading = (kind) => {
+    const jobId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(36).slice(2));
+    setLoadingKind(kind);
+    setProgress({ jobId, stage: '', rows: 0, total: null, elapsed: 0 });
+    setIsLoading(true);
+    return jobId;
+  };
   const [isConsultOpen, setIsConsultOpen] = useState(false); // Mostra/esconde a janela de pesquisar cliente
   const [selectedProc, setSelectedProc] = useState(null); // Guarda qual Card o analista clicou
   const [view, setView] = useState('hub'); // hub → login → dashboard/params/results
@@ -112,7 +138,7 @@ export default function App() {
       return;
     }
 
-    setIsLoading(true); // Liga a tela preta de carregamento
+    const jobId = startLoading('preview'); // Liga a tela preta de carregamento (com barra de progresso)
     try {
       // Faz o disparo (POST) dos dados preenchidos para a rota do Python que gera o Preview
       const res = await fetch(`${API_BASE}/api/generate-base`, {
@@ -123,7 +149,8 @@ export default function App() {
           params: formValues, 
           reg: regFilter, 
           xmlFilters: { tipo: xmlType, emitente: xmlEmit },
-          userName: user?.name 
+          userName: user?.name,
+          jobId
         })
       });
       const json = await res.json(); // Pega a resposta do Python
@@ -146,7 +173,7 @@ export default function App() {
 
   // Função que dispara quando clica no botão verde "Baixar Excel Completo"
   const exportToExcel = async () => {
-    const loadingToast = toast.loading("Extraindo base completa no servidor (Aguarde o processamento)...");
+    const jobId = startLoading('excel');
     try {
       // Chama a rota do Python que constrói o Excel no HD do servidor
       const res = await fetch(`${API_BASE}/api/download-excel`, {
@@ -157,7 +184,8 @@ export default function App() {
           params: formValues, 
           reg: regFilter, 
           xmlFilters: { tipo: xmlType, emitente: xmlEmit },
-          userName: user?.name 
+          userName: user?.name,
+          jobId
         })
       });
 
@@ -188,9 +216,11 @@ export default function App() {
       const fileName = `GET OMEGA - ${selectedProc.title}${extraPart} - ${formValues.p_cnpj || formValues.p_cliente} - ${dtI} A ${dtF}.xlsx`;
       
       saveAs(blob, fileName); // Pede pro Windows salvar o arquivo na pasta de Downloads
-      toast.success("Excel gerado e baixado com sucesso!", { id: loadingToast });
+      toast.success("Excel gerado e baixado com sucesso!");
     } catch (err) {
-      toast.error(err.message, { id: loadingToast });
+      toast.error(err.message);
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -544,17 +574,48 @@ export default function App() {
         )}
       </main>
 
-      {/* OVERLAY DE CARREGAMENTO: Cobre a tela inteira com um fundo preto transparente e a engrenagem rodando */}
-      {isLoading && (
+      {/* OVERLAY DE CARREGAMENTO: fundo escuro + engrenagem + barra de progresso (etapa, linhas e tempo) */}
+      {isLoading && (() => {
+        const st = progress.stage;
+        const hasPct = st === 'excel' && progress.total > 0;
+        const pct = hasPct ? Math.min(99, Math.floor((progress.rows / progress.total) * 100)) : null;
+        const etapa = st === 'banco' ? 'Processando no banco de dados (esta etapa é a mais demorada)...'
+          : st === 'consulta' ? 'Consultando os dados...'
+          : st === 'excel' ? 'Montando o arquivo Excel...'
+          : st === 'finalizando' ? 'Finalizando o arquivo...'
+          : 'Iniciando...';
+        const mm = String(Math.floor(progress.elapsed / 60)).padStart(2, '0');
+        const ss = String(progress.elapsed % 60).padStart(2, '0');
+        return (
         <div className="fixed inset-0 z-[200] flex flex-col items-center justify-center backdrop-blur-lg bg-[#0a0c10]/80 text-white font-mono transition-all duration-300">
           <div className="relative flex justify-center items-center w-28 h-28 mb-8">
             <div className="absolute inset-0 border-4 border-purple-500/20 rounded-full shadow-[0_0_50px_-10px_rgba(168,85,247,0.5)]"></div>
             <div className="absolute inset-0 border-4 border-purple-500 border-t-transparent rounded-full animate-spin"></div>
             <img src="/omega.png" className="w-12 h-12 animate-pulse object-contain" alt="Logo" />
           </div>
-          <h2 className="text-3xl font-black italic uppercase font-mono tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-400 animate-pulse">Gerando base...</h2>
+          <h2 className="text-3xl font-black italic uppercase font-mono tracking-tighter text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-400 animate-pulse">{loadingKind === 'excel' ? 'Gerando Excel...' : 'Gerando base...'}</h2>
+
+          <div className="w-80 max-w-[85vw] mt-8">
+            <div className="h-3 w-full rounded-full bg-white/10 overflow-hidden">
+              {hasPct
+                ? <div className="h-full rounded-full bg-gradient-to-r from-purple-500 to-pink-500 transition-all duration-500" style={{ width: `${pct}%` }}></div>
+                : <div className="h-full w-1/3 rounded-full bg-gradient-to-r from-purple-500 to-pink-500 animate-[omegaSlide_1.4s_ease-in-out_infinite]"></div>}
+            </div>
+            <div className="flex justify-between text-xs text-purple-200/80 mt-2">
+              <span>{hasPct ? `${pct}%` : 'Em andamento'}</span>
+              <span>Tempo: {mm}:{ss}</span>
+            </div>
+            <p className="text-sm text-center mt-4 text-white/90">{etapa}</p>
+            {st === 'excel' && progress.rows > 0 && (
+              <p className="text-xs text-center mt-1 text-purple-200/70">
+                {progress.rows.toLocaleString('pt-BR')}{progress.total ? ` de ${progress.total.toLocaleString('pt-BR')}` : ''} linhas gravadas
+              </p>
+            )}
+            <p className="text-xs text-center mt-5 text-white/50">Bases grandes podem levar vários minutos.</p>
+          </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

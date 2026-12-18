@@ -5,3 +5,8 @@ body {
   padding: 0;
   overflow-x: hidden;
 }
+
+@keyframes omegaSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
